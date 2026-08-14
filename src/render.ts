@@ -108,6 +108,23 @@ export function allRowsTerminal(w: WatchedJob): boolean {
 
 const FAILURE_CONCLUSIONS = new Set(["failure", "timed_out"]);
 
+// When the run is cancelled and the process is about to be force-killed, any
+// still-running rows are being torn down too. Relabel them `cancelled` so the
+// final card reads truthfully instead of freezing with spinners. Rows that
+// already reached a terminal state (a job that finished before the cancel) are
+// left untouched, so a green job stays green. Returns fresh objects; inputs are
+// not mutated.
+export function forceCancelStragglers(watched: WatchedJob[]): WatchedJob[] {
+  return watched.map((w) => ({
+    ...w,
+    rows: w.rows.map((r) =>
+      isTerminal(r)
+        ? r
+        : { ...r, status: "completed", conclusion: "cancelled" },
+    ),
+  }));
+}
+
 export function failedWatched(watched: WatchedJob[]): WatchedJob[] {
   return watched.filter((w) =>
     w.rows.some(

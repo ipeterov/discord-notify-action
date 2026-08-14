@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { Job, Run } from "../src/github.js";
-import { renderEmbed } from "../src/render.js";
+import { forceCancelStragglers, renderEmbed } from "../src/render.js";
 import type { Embed, WatchedJob } from "../src/render.js";
 
 function fakeRun(overrides: Partial<Run> = {}): Run {
@@ -362,5 +362,53 @@ describe("renderEmbed (Discord)", () => {
     const embed = renderEmbed([watched([fakeJob()])], fakeRun(), "o/r", true);
     assert.equal(embed.color, 0x8957e5);
     assert.ok(allText(embed).includes("Monitoring stopped"));
+  });
+});
+
+describe("forceCancelStragglers", () => {
+  it("relabels in-progress rows as cancelled", () => {
+    const running = fakeJob({ status: "in_progress", conclusion: null });
+    const [w] = forceCancelStragglers([watched([running])]);
+    assert.equal(w.rows[0].status, "completed");
+    assert.equal(w.rows[0].conclusion, "cancelled");
+  });
+
+  it("relabels queued/pending rows as cancelled", () => {
+    const queued = fakeJob({ status: "queued", conclusion: null });
+    const [w] = forceCancelStragglers([watched([queued])]);
+    assert.equal(w.rows[0].conclusion, "cancelled");
+  });
+
+  it("leaves already-terminal rows untouched", () => {
+    const success = fakeJob({ status: "completed", conclusion: "success" });
+    const failure = fakeJob({ status: "completed", conclusion: "failure" });
+    const [w] = forceCancelStragglers([watched([success, failure])]);
+    assert.equal(w.rows[0].conclusion, "success");
+    assert.equal(w.rows[1].conclusion, "failure");
+  });
+
+  it("does not mutate the input", () => {
+    const running = fakeJob({ status: "in_progress", conclusion: null });
+    const input = [watched([running])];
+    forceCancelStragglers(input);
+    assert.equal(input[0].rows[0].status, "in_progress");
+    assert.equal(input[0].rows[0].conclusion, null);
+  });
+
+  it("renders a cancelled card for a mixed run", () => {
+    const success = fakeJob({ status: "completed", conclusion: "success" });
+    const running = fakeJob({
+      name: "Deploy",
+      status: "in_progress",
+      conclusion: null,
+    });
+    const forced = forceCancelStragglers([
+      watched([success], "Tests"),
+      watched([running], "Deploy"),
+    ]);
+    const embed = renderEmbed(forced, fakeRun(), "o/r");
+    const text = allText(embed);
+    assert.ok(text.includes("success"), text);
+    assert.ok(text.includes("cancelled"), text);
   });
 });
