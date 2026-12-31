@@ -1,10 +1,11 @@
 import * as core from "@actions/core";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { CardChannels } from "./channels.js";
 import { DiscordClient } from "./discord.js";
 import { GitHubClient } from "./github.js";
 import type { Job, Run } from "./github.js";
-import { parseJobsInput, parsePollInterval } from "./inputs.js";
+import { parseJobsInput, parsePollInterval, parseWebhooks } from "./inputs.js";
 import { matchJobs } from "./match.js";
 import {
   allRowsTerminal,
@@ -32,7 +33,12 @@ const CANCEL_POLL_INTERVAL_MS = 1_000;
 const CANCEL_FETCH_TIMEOUT_MS = 1_500;
 
 async function main(): Promise<void> {
-  const webhook = core.getInput("webhook", { required: true });
+  const webhookInput = core.getInput("webhook", { required: true });
+  // Mask each line on its own, before anything can fail and log it.
+  for (const line of webhookInput.split(/\r?\n/)) {
+    if (line.trim()) core.setSecret(line.trim());
+  }
+  const webhooks = parseWebhooks(webhookInput);
   const jobsInput = core.getInput("jobs", { required: true });
   const watchedIds = parseJobsInput(jobsInput);
   const pollIntervalMs = parsePollInterval(core.getInput("poll_interval"));
@@ -43,10 +49,11 @@ async function main(): Promise<void> {
   const repo = requireEnv("GITHUB_REPOSITORY");
   const runId = requireEnv("GITHUB_RUN_ID");
 
-  core.setSecret(webhook);
-
   const gh = new GitHubClient(token);
-  const discord = new DiscordClient(webhook);
+  const channels = new CardChannels(
+    webhooks.map((url) => new DiscordClient(url)),
+    core.warning,
+  );
 
   try {
     const runPromise = gh.fetchRun(repo, runId);
@@ -67,23 +74,19 @@ async function main(): Promise<void> {
 
     const watched = buildWatched(watchedIds, meta, jobs);
     const embed = renderEmbed(watched, run, repo, false, buildNumber);
-    const messageId = await discord.post(embed);
+    await channels.update(embed);
 
-    let lastPayload = JSON.stringify(embed);
     let lastRun = run;
 
-    // Patch the card only when the render actually changed. Shared by the poll
-    // loop and the cancel-drain so both dedupe against the same last payload.
+    // Channels skip renders they already show. Shared by the poll loop and the
+    // cancel-drain so both dedupe against the same last payload.
     const patchIfChanged = async (
       nextWatched: WatchedJob[],
       nextRun: Run,
     ): Promise<void> => {
-      const nextEmbed = renderEmbed(nextWatched, nextRun, repo, false, buildNumber);
-      const nextPayload = JSON.stringify(nextEmbed);
-      if (nextPayload !== lastPayload) {
-        await discord.patch(messageId, nextEmbed);
-        lastPayload = nextPayload;
-      }
+      await channels.update(
+        renderEmbed(nextWatched, nextRun, repo, false, buildNumber),
+      );
     };
 
     // Tripped by SIGINT/SIGTERM (run cancelled). We can't do the async
@@ -103,6 +106,7 @@ async function main(): Promise<void> {
     while (Date.now() < deadline) {
       if (watched.every(allRowsTerminal)) {
         reportWatchedFailures(watched);
+        reportDeliveryFailures(channels);
         return;
       }
       if (cancelling) break;
@@ -128,7 +132,7 @@ async function main(): Promise<void> {
         core.error(`Notify Discord: GitHub polling failed: ${msg}`);
         const errEmbed = renderEmbed(watched, lastRun, repo, true, buildNumber);
         try {
-          await discord.patch(messageId, errEmbed);
+          await channels.update(errEmbed);
         } catch {
           // The Discord patch is best-effort; the job failure below is what matters.
         }
@@ -158,7 +162,7 @@ async function main(): Promise<void> {
 
     core.setFailed("Notify Discord: poll deadline exceeded");
   } finally {
-    await Promise.all([gh.close(), discord.close()]);
+    await Promise.all([gh.close(), channels.close()]);
   }
 }
 
@@ -268,6 +272,12 @@ function reportWatchedFailures(watched: WatchedJob[]): void {
   if (failed.length === 0) return;
   const ids = failed.map((w) => w.id).join(", ");
   core.setFailed(`Watched job(s) failed: ${ids}`);
+}
+
+function reportDeliveryFailures(channels: CardChannels): void {
+  const failures = channels.failures();
+  if (failures.length === 0) return;
+  core.setFailed(`Discord card not up to date: ${failures.join("; ")}`);
 }
 
 function buildWatched(

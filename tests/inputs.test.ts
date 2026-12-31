@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { parseJobsInput, parsePollInterval } from "../src/inputs.js";
+import { parseJobsInput, parsePollInterval, parseWebhooks } from "../src/inputs.js";
 
 describe("parseJobsInput", () => {
   it("accepts a single scalar (mirrors `needs: linters`)", () => {
@@ -61,5 +61,31 @@ describe("parsePollInterval", () => {
 
   it("rejects non-numeric input", () => {
     assert.throws(() => parsePollInterval("fast"), /Expected a number of seconds/);
+  });
+});
+
+describe("parseWebhooks", () => {
+  const a = "https://discord.com/api/webhooks/1/aaa";
+  const b = "https://discord.com/api/webhooks/2/bbb";
+
+  it("accepts a single URL", () => {
+    assert.deepEqual(parseWebhooks(a), [a]);
+  });
+
+  it("accepts one URL per line, skipping blanks and duplicates", () => {
+    assert.deepEqual(parseWebhooks(`${a}\r\n\n  ${b}  \n${a}\n`), [a, b]);
+  });
+
+  it("rejects empty input", () => {
+    assert.throws(() => parseWebhooks(" \n "), /empty/);
+  });
+
+  it("rejects malformed entries without leaking them", () => {
+    for (const bad of ["secret-token", `- ${b}`, `${a} ${b}`]) {
+      assert.throws(
+        () => parseWebhooks(`${a}\n${bad}`),
+        (err: Error) => /entry #2/.test(err.message) && !err.message.includes(bad),
+      );
+    }
   });
 });

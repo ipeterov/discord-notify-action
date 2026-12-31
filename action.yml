@@ -5,7 +5,9 @@ branding:
   color: purple
 inputs:
   webhook:
-    description: Discord webhook URL.
+    description: |
+      Discord webhook URL. To post the same card to several channels, pass one
+      URL per line.
     required: true
   jobs:
     description: |

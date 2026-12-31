@@ -66395,6 +66395,74 @@ module.exports = {
 
 /***/ }),
 
+/***/ 5515:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.CardChannels = void 0;
+// Mirrors one card to several webhooks. Each channel tracks its own message id
+// and last delivered payload, so a channel that misses an update catches up on
+// the next one without affecting the others.
+class CardChannels {
+    warn;
+    channels;
+    constructor(clients, warn) {
+        this.warn = warn;
+        this.channels = clients.map((client, i) => ({
+            label: `webhook #${i + 1}`,
+            client,
+        }));
+    }
+    // Bring every channel up to date with `embed`, skipping those that already
+    // show it. Throws only when no channel is working.
+    async update(embed) {
+        const payload = JSON.stringify(embed);
+        await Promise.all(this.channels.map((c) => this.deliver(c, embed, payload)));
+        if (this.channels.every((c) => c.error !== undefined)) {
+            throw new Error(this.failures().join("; "));
+        }
+    }
+    // Channels whose most recent update didn't get through.
+    failures() {
+        return this.channels
+            .filter((c) => c.error !== undefined)
+            .map((c) => `${c.label}: ${c.error}`);
+    }
+    async close() {
+        await Promise.all(this.channels.map((c) => c.client.close()));
+    }
+    async deliver(channel, embed, payload) {
+        if (channel.lastPayload === payload) {
+            channel.error = undefined;
+            return;
+        }
+        try {
+            if (channel.messageId === undefined) {
+                channel.messageId = await channel.client.post(embed);
+            }
+            else {
+                await channel.client.patch(channel.messageId, embed);
+            }
+            channel.lastPayload = payload;
+            channel.error = undefined;
+        }
+        catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            // Warn once per outage, not on every poll.
+            if (channel.error === undefined) {
+                this.warn(`Discord update failed for ${channel.label}, will retry: ${msg}`);
+            }
+            channel.error = msg;
+        }
+    }
+}
+exports.CardChannels = CardChannels;
+
+
+/***/ }),
+
 /***/ 7791:
 /***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
 
@@ -66624,6 +66692,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 const core = __importStar(__nccwpck_require__(7484));
 const promises_1 = __nccwpck_require__(8500);
+const channels_js_1 = __nccwpck_require__(5515);
 const discord_js_1 = __nccwpck_require__(7791);
 const github_js_1 = __nccwpck_require__(9248);
 const inputs_js_1 = __nccwpck_require__(8422);
@@ -66644,7 +66713,13 @@ const CANCEL_POLL_INTERVAL_MS = 1_000;
 // whole budget and leave us with nothing patched.
 const CANCEL_FETCH_TIMEOUT_MS = 1_500;
 async function main() {
-    const webhook = core.getInput("webhook", { required: true });
+    const webhookInput = core.getInput("webhook", { required: true });
+    // Mask each line on its own, before anything can fail and log it.
+    for (const line of webhookInput.split(/\r?\n/)) {
+        if (line.trim())
+            core.setSecret(line.trim());
+    }
+    const webhooks = (0, inputs_js_1.parseWebhooks)(webhookInput);
     const jobsInput = core.getInput("jobs", { required: true });
     const watchedIds = (0, inputs_js_1.parseJobsInput)(jobsInput);
     const pollIntervalMs = (0, inputs_js_1.parsePollInterval)(core.getInput("poll_interval"));
@@ -66652,9 +66727,8 @@ async function main() {
     const token = core.getInput("github-token") || process.env.GITHUB_TOKEN || "";
     const repo = requireEnv("GITHUB_REPOSITORY");
     const runId = requireEnv("GITHUB_RUN_ID");
-    core.setSecret(webhook);
     const gh = new github_js_1.GitHubClient(token);
-    const discord = new discord_js_1.DiscordClient(webhook);
+    const channels = new channels_js_1.CardChannels(webhooks.map((url) => new discord_js_1.DiscordClient(url)), core.warning);
     try {
         const runPromise = gh.fetchRun(repo, runId);
         const jobsPromise = gh.fetchJobs(repo, runId);
@@ -66669,18 +66743,12 @@ async function main() {
         warnDynamicNames(watchedIds, meta);
         const watched = buildWatched(watchedIds, meta, jobs);
         const embed = (0, render_js_1.renderEmbed)(watched, run, repo, false, buildNumber);
-        const messageId = await discord.post(embed);
-        let lastPayload = JSON.stringify(embed);
+        await channels.update(embed);
         let lastRun = run;
-        // Patch the card only when the render actually changed. Shared by the poll
-        // loop and the cancel-drain so both dedupe against the same last payload.
+        // Channels skip renders they already show. Shared by the poll loop and the
+        // cancel-drain so both dedupe against the same last payload.
         const patchIfChanged = async (nextWatched, nextRun) => {
-            const nextEmbed = (0, render_js_1.renderEmbed)(nextWatched, nextRun, repo, false, buildNumber);
-            const nextPayload = JSON.stringify(nextEmbed);
-            if (nextPayload !== lastPayload) {
-                await discord.patch(messageId, nextEmbed);
-                lastPayload = nextPayload;
-            }
+            await channels.update((0, render_js_1.renderEmbed)(nextWatched, nextRun, repo, false, buildNumber));
         };
         // Tripped by SIGINT/SIGTERM (run cancelled). We can't do the async
         // poll-and-patch inside the signal handler itself, so the handler just
@@ -66697,6 +66765,7 @@ async function main() {
         while (Date.now() < deadline) {
             if (watched.every(render_js_1.allRowsTerminal)) {
                 reportWatchedFailures(watched);
+                reportDeliveryFailures(channels);
                 return;
             }
             if (cancelling)
@@ -66724,7 +66793,7 @@ async function main() {
                 core.error(`Notify Discord: GitHub polling failed: ${msg}`);
                 const errEmbed = (0, render_js_1.renderEmbed)(watched, lastRun, repo, true, buildNumber);
                 try {
-                    await discord.patch(messageId, errEmbed);
+                    await channels.update(errEmbed);
                 }
                 catch {
                     // The Discord patch is best-effort; the job failure below is what matters.
@@ -66744,7 +66813,7 @@ async function main() {
         core.setFailed("Notify Discord: poll deadline exceeded");
     }
     finally {
-        await Promise.all([gh.close(), discord.close()]);
+        await Promise.all([gh.close(), channels.close()]);
     }
 }
 // Called once the run is cancelled. Keeps polling briefly so jobs still mid
@@ -66826,6 +66895,12 @@ function reportWatchedFailures(watched) {
     const ids = failed.map((w) => w.id).join(", ");
     core.setFailed(`Watched job(s) failed: ${ids}`);
 }
+function reportDeliveryFailures(channels) {
+    const failures = channels.failures();
+    if (failures.length === 0)
+        return;
+    core.setFailed(`Discord card not up to date: ${failures.join("; ")}`);
+}
 function buildWatched(ids, meta, jobs) {
     return ids.map((id) => {
         const m = meta.get(id);
@@ -66880,6 +66955,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.parsePollInterval = parsePollInterval;
+exports.parseWebhooks = parseWebhooks;
 exports.parseJobsInput = parseJobsInput;
 const yaml = __importStar(__nccwpck_require__(4281));
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
@@ -66900,6 +66976,23 @@ function parsePollInterval(raw) {
         throw new Error(`\`poll_interval\` must be at least 1 second, got '${raw}'.`);
     }
     return ms;
+}
+// One webhook URL per line. Blank lines are skipped, so an unset optional secret
+// is harmless. Errors name the position only: the value is a secret.
+function parseWebhooks(raw) {
+    const urls = raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line !== "");
+    if (urls.length === 0) {
+        throw new Error("`webhook` input is empty");
+    }
+    urls.forEach((url, i) => {
+        if (/\s/.test(url) || !/^https?:\/\//.test(url) || !URL.canParse(url)) {
+            throw new Error(`\`webhook\` entry #${i + 1} is not a valid URL. Expected one URL per line.`);
+        }
+    });
+    return [...new Set(urls)];
 }
 function parseJobsInput(raw) {
     const trimmed = raw.trim();

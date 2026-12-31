@@ -49,7 +49,7 @@ Discord webhook message until every watched job reaches a terminal state.
 
 | Input           | Required | Description |
 |-----------------|----------|-------------|
-| `webhook`       | yes      | Discord webhook URL. Set this from a secret. |
+| `webhook`       | yes      | Discord webhook URL, or several, one per line. Set these from secrets. |
 | `jobs`          | yes      | Job ids to watch, in the same form `needs:` accepts. Accepts a scalar, a flow list, or a block list. |
 | `poll_interval` | no       | How often to poll the GitHub API, in seconds. Defaults to `5`. Must be at least `1` — polling faster risks rate limits and buys little. |
 | `build_number`  | no       | Your own build number to show in the card title (e.g. `build #6128`). When unset, the title uses GitHub's run number (`run #<run_number>`). |
@@ -68,6 +68,21 @@ jobs: |
 
 Job ids must match the YAML keys under `jobs:` in your workflow file — the same
 strings you'd use in `needs:`.
+
+### Multiple webhooks
+
+To post the same card to several channels, pass one webhook URL per line:
+
+```yaml
+webhook: |
+  ${{ secrets.DISCORD_WEBHOOK }}
+  ${{ secrets.DISCORD_WEBHOOK_PUBLIC }}
+```
+
+All channels share one polling loop, so extra webhooks don't cost extra GitHub
+API requests. If a channel fails, the others keep updating and the failed one is
+retried on every poll. The notify job fails if a channel is still out of date at
+the end, or as soon as every channel is failing.
 
 ## Required permissions
 

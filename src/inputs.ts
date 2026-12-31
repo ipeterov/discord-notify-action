@@ -22,6 +22,26 @@ export function parsePollInterval(raw: string): number {
   return ms;
 }
 
+// One webhook URL per line. Blank lines are skipped, so an unset optional secret
+// is harmless. Errors name the position only: the value is a secret.
+export function parseWebhooks(raw: string): string[] {
+  const urls = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  if (urls.length === 0) {
+    throw new Error("`webhook` input is empty");
+  }
+  urls.forEach((url, i) => {
+    if (/\s/.test(url) || !/^https?:\/\//.test(url) || !URL.canParse(url)) {
+      throw new Error(
+        `\`webhook\` entry #${i + 1} is not a valid URL. Expected one URL per line.`,
+      );
+    }
+  });
+  return [...new Set(urls)];
+}
+
 export function parseJobsInput(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed) {
